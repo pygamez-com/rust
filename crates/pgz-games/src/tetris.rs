@@ -513,6 +513,10 @@ pub struct TetrisGame {
     finish_dur: f64,
     over_at: f64,
     prev_four: bool,
+    /// Wie oft in dieser Runde Rueckgaengig (Solo, Taste R).
+    undos: i64,
+    /// Was der letzte Stein ausserhalb des Felds aenderte: (Kristalle, prev_four davor).
+    undo_extra: Option<(i64, bool)>,
     setup_focus: i64,
     over_rects: Vec<(&'static str, Rect)>,
     rec: Option<replay::Recorder>,
@@ -578,6 +582,8 @@ impl TetrisGame {
             finish_dur: 0.0,
             over_at: 0.0,
             prev_four: false,
+            undos: 0,
+            undo_extra: None,
             setup_focus: 0,
             over_rects: Vec::new(),
             rec: None,
@@ -959,6 +965,11 @@ impl TetrisGame {
         } else {
             self.boards = vec![Board::new(s32, 1, true)];
         }
+        if !self.versus {
+            self.boards[0].enable_undo();
+        }
+        self.undos = 0;
+        self.undo_extra = None;
         self.pads = self.boards.iter().map(|_| Pad::default()).collect();
         self.fx = self.boards.iter().map(|_| Fx::new()).collect();
         self.ai = if self.b.mode == "versus_ai" { Some(AiPlayer::new(self.ai_level, seed)) } else { None };
@@ -1063,6 +1074,40 @@ impl TetrisGame {
         }
         self.fx[slot].shake = self.fx[slot].shake.max(0.12);
         self.boards[slot].hard_drop();
+    }
+
+    /// `_undo()` - Solo: den zuletzt gesetzten Stein zuruecknehmen (ein
+    /// Schritt). Das Feld springt auf den Stand vor dem Stein; hier werden
+    /// zusaetzlich seine Kristalle abgezogen und der tetris_b2b-Merker
+    /// zurueckgesetzt.
+    fn undo(&mut self) -> bool {
+        if !self.boards[0].can_undo() {
+            return false;
+        }
+        // Hard Drop und R im selben Bild: on_lock lief fuer diesen Stein noch nicht.
+        let unseen = self.boards[0].events.iter().any(|e| matches!(e, Event::Lock(_)));
+        self.boards[0].undo();
+        let extra = if unseen { None } else { self.undo_extra };
+        self.undo_extra = None;
+        if let Some((coins, prev_four)) = extra {
+            if coins > 0 {
+                self.b.coins_run[0] = (self.b.coins_run[0] - coins).max(0);
+            }
+            self.prev_four = prev_four;
+        }
+        self.undos += 1;
+        let f = &mut self.fx[0];
+        f.clear_t = 9.0;
+        f.flash_t = 9.0;
+        f.trail_t = 9.0;
+        f.clear_rows.clear();
+        f.shift.clear();
+        f.shake = 0.0;
+        f.rise_t = 9.0;
+        let col = ui::mix(ui::pal().text, self.b.accent, 0.35);
+        self.callout(0, vec![(t("tetris.call.undo"), col)], Vec::new());
+        self.b.play_sound("click");
+        true
     }
 
     fn handle_over(&mut self, ev: &InputEvent) {
@@ -1175,10 +1220,15 @@ impl TetrisGame {
         if human || lines != 0 {
             self.b.play_sound(if lines == 0 { "lock" } else { "line" });
         }
+        let mut coins = 0;
         if human && lines != 0 {
             // Skin-Shop: 1 Kristall je Zeile, Tetris +4, T-Spin +3.
-            let n = lines + if lines == 4 { 4 } else { 0 } + if info.spin.is_some_and(|s| !s.is_empty()) { 3 } else { 0 };
-            self.b.earn(n, if self.b.multiplayer { i } else { 0 });
+            coins = lines + if lines == 4 { 4 } else { 0 } + if info.spin.is_some_and(|s| !s.is_empty()) { 3 } else { 0 };
+            self.b.earn(coins, if self.b.multiplayer { i } else { 0 });
+        }
+        if self.boards[i].undo_on {
+            // Fuer Rueckgaengig: was dieser Stein ausserhalb des Felds aendert.
+            self.undo_extra = Some((coins, self.prev_four));
         }
         if lines != 0 {
             let f = &mut self.fx[i];
@@ -2537,6 +2587,9 @@ impl TetrisGame {
                 rows.push((t("tetris.stat.level"), s0.level.to_string(), p.text));
             }
             rows.push((t("tetris.stat.pps"), format!("{:.2}", s0.pps), p.text));
+            if self.undos != 0 {
+                rows.push((t("tetris.stat.undos"), self.undos.to_string(), p.text_dim));
+            }
             return (title, color, rows, badge, None);
         }
         let (title, color) = match res.winner {
@@ -2771,7 +2824,11 @@ impl TetrisGame {
         let img = Self::fit_render(&t("tetris.setup_hint"), &self.tiny, p.text_faint, w - 20);
         s.blr(&img, img.get_rect().midtop_at((cx, y1)));
         if self.b.mode != "multi" {
-            let img = Self::fit_render(&t("tetris.keys_solo"), &self.tiny, ui::mix(self.b.accent, p.text, 0.45), w - 20);
+            let mut keys = t("tetris.keys_solo");
+            if self.b.mode == "solo" {
+                keys = format!("{} · {}", keys, t("tetris.keys_undo"));
+            }
+            let img = Self::fit_render(&keys, &self.tiny, ui::mix(self.b.accent, p.text, 0.45), w - 20);
             s.blr(&img, img.get_rect().midtop_at((cx, y2)));
         }
     }
@@ -2942,11 +2999,19 @@ impl Game for TetrisGame {
             return;
         }
         let key = ev.key.clone();
-        if self.b.mode == "solo" && self.variant != "marathon" && (key == "r" || key == "R") && self.b.key_is_free(&key) {
+        // Schneller Neustart nur in Sprint/Ultra - jetzt auf der Ruecktaste.
+        if self.b.mode == "solo" && self.variant != "marathon" && key == "BackSpace" && self.b.key_is_free(&key) {
             self.start();
             return;
         }
         let live = self.state == St::Play;
+        // Solo: R nimmt den zuletzt gesetzten Stein zurueck (gegen Verklicker).
+        if self.b.mode == "solo" && (key == "r" || key == "R") && self.b.key_is_free(&key) {
+            if live {
+                self.undo();
+            }
+            return;
+        }
         for (slot, player, extra) in self.human_slots() {
             self.play_key(slot, player, extra, &key, live);
         }

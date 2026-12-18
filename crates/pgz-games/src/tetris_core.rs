@@ -263,6 +263,7 @@ pub fn drop_y(rows: &[u32], kind: char, rot: i32, x: i32, mut y: i32) -> i32 {
 }
 
 /// Steinfolge: 7-Bag oder (im Replay) die aufgezeichnete Vorschau.
+#[derive(Clone)]
 pub enum Queue {
     /// `PieceQueue(seed)`
     Bag {
@@ -433,6 +434,45 @@ pub struct Board {
     fall_acc: f64,
     /// Tiefster Stand.
     pub lowest: i32,
+    /// Rueckgaengig eingeschaltet (nur Solo, siehe `enable_undo`).
+    pub undo_on: bool,
+    turn: Option<Box<TurnSnap>>,
+    undo_snap: Option<Box<TurnSnap>>,
+}
+
+/// Stand zu Beginn eines Zugs - `Board._snapshot()` in Python.
+#[derive(Clone)]
+struct TurnSnap {
+    rows: Vec<u32>,
+    cells: Vec<[Option<char>; 10]>,
+    queue: Queue,
+    grng: Rand,
+    hold_kind: Option<char>,
+    hold_used: bool,
+    level: i64,
+    lines: i64,
+    score: i64,
+    pieces: i64,
+    combo: i64,
+    b2b: bool,
+    tetrises: i64,
+    tspins: i64,
+    attack_sent: i64,
+    garbage_received: i64,
+    pending: Vec<(i64, i64, f64)>,
+    dead: bool,
+    dead_reason: Option<&'static str>,
+    active: bool,
+    kind: char,
+    rot: i32,
+    x: i32,
+    y: i32,
+    last_rot: bool,
+    last_kick: i32,
+    lock_timer: f64,
+    lock_resets: i32,
+    fall_acc: f64,
+    lowest: i32,
 }
 
 impl Board {
@@ -475,9 +515,112 @@ impl Board {
             lock_resets: 0,
             fall_acc: 0.0,
             lowest: 0,
+            undo_on: false,
+            turn: None,
+            undo_snap: None,
         };
         b.spawn(None);
         b
+    }
+
+    // ----- Rueckgaengig (Solo) ------------------------------------------
+    // Ein "Zug" beginnt, wenn nach dem Einrasten der naechste Stein
+    // erscheint. Sein Anfangsstand wird festgehalten; rastet der Stein ein,
+    // wird dieser Stand zum Rueckgaengig-Punkt. Halten gehoert zum Zug
+    // (`hold()` spawnt ohne neuen Schnappschuss). Genau EIN Schritt.
+
+    /// `enable_undo()` - schaltet Rueckgaengig fuer dieses Feld ein (Solo).
+    pub fn enable_undo(&mut self) {
+        self.undo_on = true;
+        self.undo_snap = None;
+        self.turn = if self.active { Some(Box::new(self.snapshot())) } else { None };
+    }
+
+    fn snapshot(&self) -> TurnSnap {
+        TurnSnap {
+            rows: self.rows.clone(),
+            cells: self.cells.clone(),
+            queue: self.queue.clone(),
+            grng: self.grng.clone(),
+            hold_kind: self.hold_kind,
+            hold_used: self.hold_used,
+            level: self.level,
+            lines: self.lines,
+            score: self.score,
+            pieces: self.pieces,
+            combo: self.combo,
+            b2b: self.b2b,
+            tetrises: self.tetrises,
+            tspins: self.tspins,
+            attack_sent: self.attack_sent,
+            garbage_received: self.garbage_received,
+            pending: self.pending.clone(),
+            dead: self.dead,
+            dead_reason: self.dead_reason,
+            active: self.active,
+            kind: self.kind,
+            rot: self.rot,
+            x: self.x,
+            y: self.y,
+            last_rot: self.last_rot,
+            last_kick: self.last_kick,
+            lock_timer: self.lock_timer,
+            lock_resets: self.lock_resets,
+            fall_acc: self.fall_acc,
+            lowest: self.lowest,
+        }
+    }
+
+    /// `can_undo()` - laesst sich der zuletzt gesetzte Stein zuruecknehmen?
+    pub fn can_undo(&self) -> bool {
+        self.undo_on && self.undo_snap.is_some() && !self.dead
+    }
+
+    /// `undo()` - setzt das Feld auf den Stand vor dem zuletzt gesetzten Stein.
+    pub fn undo(&mut self) -> bool {
+        if !self.can_undo() {
+            return false;
+        }
+        let Some(snap) = self.undo_snap.take() else {
+            return false;
+        };
+        let s = (*snap).clone();
+        self.rows = s.rows;
+        self.cells = s.cells;
+        self.queue = s.queue;
+        self.grng = s.grng;
+        self.hold_kind = s.hold_kind;
+        self.hold_used = s.hold_used;
+        self.level = s.level;
+        self.lines = s.lines;
+        self.score = s.score;
+        self.pieces = s.pieces;
+        self.combo = s.combo;
+        self.b2b = s.b2b;
+        self.tetrises = s.tetrises;
+        self.tspins = s.tspins;
+        self.attack_sent = s.attack_sent;
+        self.garbage_received = s.garbage_received;
+        self.pending = s.pending;
+        self.dead = s.dead;
+        self.dead_reason = s.dead_reason;
+        self.active = s.active;
+        self.kind = s.kind;
+        self.rot = s.rot;
+        self.x = s.x;
+        self.y = s.y;
+        self.last_rot = s.last_rot;
+        self.last_kick = s.last_kick;
+        self.lock_timer = s.lock_timer;
+        self.lock_resets = s.lock_resets;
+        self.fall_acc = s.fall_acc;
+        self.lowest = s.lowest;
+        // Version und Steinnummer laufen weiter (Zeichen-Cache, Replay, KI).
+        self.version += 1;
+        self.piece_id += 1;
+        self.events.clear();
+        self.turn = Some(snap);
+        true
     }
 
     /// `spawn(kind)`
@@ -704,6 +847,9 @@ impl Board {
     }
 
     fn lock(&mut self, drop: i32) -> Option<LockInfo> {
+        if self.undo_on {
+            self.undo_snap = self.turn.take();
+        }
         let kind = self.kind;
         let spin = self.spin_type();
         let cells = self.cells_at(None);
@@ -809,6 +955,9 @@ impl Board {
         }
         if !self.dead {
             self.spawn(None);
+            if self.undo_on && self.active {
+                self.turn = Some(Box::new(self.snapshot()));
+            }
         }
         Some(info)
     }

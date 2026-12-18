@@ -333,7 +333,10 @@ LAEUFE = {
     "tetris": [("solo", 900, "Return _ _ _ _ _ _ " + wdh("Left Up space Right Right z space c Down space", 6), 8),
                ("solo", 600, "2 Down Down Left Return _ _ _ _ _ _ " + wdh("x Left Left space", 10), 6),
                ("versus_ai", 900, "3 Return _ _ _ _ _ _ " + wdh("space Up Right space", 15), 10),
-               ("multi", 700, "Return _ _ _ _ _ _ " + wdh("a space Left Return w e q Shift_R", 8), 8)],
+               ("multi", 700, "Return _ _ _ _ _ _ " + wdh("a space Left Return w e q Shift_R", 8), 8),
+               # Rueckgaengig (R) im Marathon, Sofort-Neustart (BackSpace) im Sprint
+               ("solo", 700, "Return _ _ _ _ _ _ " + wdh("space r Left space Right r Up c space r r space", 5), 7),
+               ("solo", 500, "2 Return _ _ _ _ _ _ space space r BackSpace _ _ _ _ _ _ space r space", 8)],
     "casino": [("roulette", 900, "Return 5 @300:400 ~200:300 @200:300 3 @250:350 @250:350:3 d space _ _ _ _ "
                                  "space _ _ _ _ _ _ _ _ _ _ _ r space", 20),
                ("slots", 900, "t space _ _ _ _ _ i _ i Up Up a _ _ _ _ _ _ _ _ _ _ a ~50:110 Down space", 15)],
