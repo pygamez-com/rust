@@ -769,6 +769,37 @@ impl PokerGame {
         self.phase = Phase::Showdown;
     }
 
+    /// Nach dem eigenen Fold: hätte die eigene Hand gewonnen?
+    ///
+    /// Hold'em: das Board wird zu Ende aufgedeckt - genau die nächsten Karten
+    /// vom Deck, die gekommen wären. 5 Card Draw: die Hände, wie sie gerade
+    /// sind. Die Karten aller, die noch drin sind, werden aufgedeckt, damit man
+    /// es am Tisch nachprüfen kann. Nur ein klarer Sieg gegen JEDEN von ihnen
+    /// zählt (Gleichstand = nein).
+    fn would_have_won(&mut self) -> bool {
+        let holdem = self.mode() == "holdem";
+        if holdem {
+            while self.community.len() < 5 && !self.deck.is_empty() {
+                let c = self.draw_card(true);
+                self.community.push(c);
+            }
+        }
+        for p in self.players.iter_mut().filter(|p| !p.folded) {
+            for c in p.hole.iter_mut() {
+                c.face_up = true;
+            }
+        }
+        let rank = |p: &Player| {
+            let mut cards = p.hole.clone();
+            if holdem {
+                cards.extend(&self.community);
+            }
+            best_hand(&cards)
+        };
+        let mine = rank(&self.players[0]);
+        self.players.iter().filter(|p| !p.folded).all(|p| mine > rank(p))
+    }
+
     fn award(&mut self, winners: &[usize], rank: Option<Vec<i64>>) {
         let share = py::fdiv(self.pot, winners.len() as i64);
         let rem = self.pot - share * winners.len() as i64;
@@ -790,7 +821,9 @@ impl PokerGame {
             };
             self.b.play_sound("win");
         } else {
-            self.msg = t("poker.you_lose");
+            // Gefoldet, aber die beste Hand gehabt? Dann steht das da.
+            let would = self.players[0].folded && self.would_have_won();
+            self.msg = t(if would { "poker.lost_would_win" } else { "poker.you_lose" });
             self.b.play_sound("gameover");
         }
         self.reveal = true;
