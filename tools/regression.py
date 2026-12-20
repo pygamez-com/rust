@@ -253,7 +253,19 @@ LAEUFE = {
     "tunnel": [("endless", 600, "Return " + wdh("+Left _ -Left +Right _ -Right", 10), 8),
                ("levels", 400, "Return Return " + wdh("+Up _ -Up", 6), 10)],
     "airhockey": [("single", 600, "Return " + wdh("~200:400 ~320:380 ~440:420", 20), 8)],
-    "asteroids": [("single", 600, "Return " + wdh("+Up _ -Up +Left _ -Left space space", 10), 6)],
+    "asteroids": [("single", 600, "Return " + wdh("+Up _ -Up +Left _ -Left space space", 10), 6),
+                  # Klick-Modus: Raster aus Klicks (@) und Mausbewegungen (~, Hover), bis
+                  # die Wellen-Uhr (mittel: 30 s) ablaeuft -> Game Over -> Enter = Revanche.
+                  ("click", 2400, "Return " + wdh("_", 12) + " "
+                   + wdh(" ".join("%s%d:%d" % ("~" if (x + y) % 3 == 0 else "@", x, y)
+                                  for y in range(50, 431, 76) for x in range(60, 581, 80)), 11)
+                   + " " + wdh("_", 30) + " Return _ _ @320:240 " + wdh("_", 16) + " "
+                   + wdh("@200:200 ~320:240 @440:280 @120:400", 8), 3),
+                  # Klick-Setup (Untertitel mit Bestwert, Klick-Hinweis) + Schalter
+                  ("click", 60, "_ Left _ Right u _ u p _ p", 3),
+                  # Fokusverlust mitten in der Welle pausiert (pause_on_blur), Escape weiter
+                  ("click", 400, "Return " + wdh("_", 25) + " @320:240 ~200:200 !blur _ _ _ _ Escape "
+                   + wdh("_", 5) + " " + wdh("@160:240 @480:240", 6), 3)],
     "invaders": [("classic", 600, "Return " + wdh("+Left _ -Left space +Right _ -Right space", 10), 6),
                  ("free", 400, "Return " + wdh("+Right _ -Right space", 10), 6)],
     "pacman": [("single", 600, "Return " + wdh("Left _ Up _ Right _ Down", 10), 8)],
@@ -570,6 +582,7 @@ BILDSCHIRME = [
     ("screen:wiki:lamamines", 60, "Next Next Down Up Next", 3, False),
     ("screen:wiki:lamaplinko", 60, "Down Down Next Down", 3, False),
     ("screen:wiki:lamacrash", 60, "Next Down Next Next Up", 3, False),
+    ("screen:wiki:asteroids", 60, "Next Down Next Next Down", 3, False),
     # Optionen-Seite (neuer Abschnitt Spieleliste/Favoriten) und Erste Schritte (Sidebar-Stern)
     ("screen:wiki:options", 40, "Down Down Next", 3, False),
     ("screen:wiki:start", 40, "Next Down", 3, False),
@@ -607,6 +620,9 @@ BILDSCHIRME = [
     ("screen:pregame:aim", 50, "Down Down Down Down Right Right Right Right ~240:300", 3, {"res": (480, 360)}),
     ("screen:pregame:solitaire", 40, "Down Down Down Down Down Right Right Left", 3, True),
     ("screen:pregame:sudoku", 30, "Down Down Down Down Down", 3, True),
+    # Asteroids: drei Modus-Knoepfe (Einzel / Mehr / Klick-Modus)
+    ("screen:pregame:asteroids", 50, "Down Down Down Down Right Right ~320:300", 3, True),
+    ("screen:pregame:asteroids", 50, "Down Down Down Down Right Right Left", 3, {"res": (480, 360)}),
 ]
 
 

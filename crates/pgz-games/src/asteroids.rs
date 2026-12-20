@@ -6,8 +6,17 @@
 //! zackige rotierende Brocken in drei Groessen, Wellen, UFO mit Zielfehler,
 //! Power-Ups (Schild, Dreifach, Schnellfeuer), Hyperraum mit Restrisiko,
 //! Extraleben, Partikel und Kamera-Wackeln.
+//!
+//! Klick-Modus (Modus `"click"`, aus `games/asteroids_click.py`): kein Schiff -
+//! Brocken, UFO und Power-Ups (S Zeitlupe, B Bombe, + Extrazeit) werden
+//! angeklickt. Jede Welle hat eine Uhr, Restzeit = Zeitbonus, Uhr bei 0 =
+//! Game Over; Treffer in Folge steigern die Combo (bis x5), ein Fehlklick setzt
+//! sie zurueck. Eigener Bestwert im mem.json-Abschnitt `asteroids`
+//! (`{"click_best": N}`), `score` bleibt 0.
 
+use pgz_core::store;
 use pgz_engine::prelude::*;
+use serde_json::{json, Map, Value};
 
 const COL_BG: (i32, i32, i32) = (8, 10, 20);
 const COL_TEXT: Color = Color::rgb(232, 234, 240);
@@ -55,6 +64,37 @@ const POWERUP_KINDS: [(&str, &str, Color, f64); 3] = [
 ];
 const POWERUP_DROP: f64 = 0.18;
 const POWERUP_LIFE: f64 = 9.0;
+
+// ----- Klick-Modus (Werte wie games/asteroids_click.py) -----
+const CLICK_SECTION: &str = "asteroids";
+const CLICK_TIME_BASE: f64 = 10.0;
+const CLICK_TIME_PER_ROCK: [f64; 3] = [6.0, 5.0, 4.0];
+const CLICK_BONUS_PER_SEC: i64 = 10;
+const COMBO_STEP: i64 = 5;
+const COMBO_MAX: i64 = 5;
+const ROCK_HIT_PAD: f64 = 3.0;
+const UFO_HIT_PAD: f64 = 6.0;
+const ITEM_HIT_R: f64 = 16.0;
+const SLOW_FACTOR: f64 = 0.4;
+const BOMB_R: f64 = 130.0;
+const EXTRA_TIME: i64 = 8;
+const TIME_UP_T: f64 = 1.4;
+const TICK_FROM: i64 = 5;
+const RING_T: f64 = 0.3;
+const BLAST_T: f64 = 0.45;
+const RING_MISS: i32 = 0;
+const RING_HIT: i32 = 1;
+const RING_BLAST: i32 = 2;
+/// Gleiche Laenge wie `POWERUP_KINDS`, damit der Drop in beiden Modi gleich bleibt.
+const CLICK_POWERUPS: [(&str, &str, Color, f64); 3] = [
+    ("slow", "S", Color::rgb(110, 220, 220), 6.0),
+    ("bomb", "B", Color::rgb(245, 120, 100), 0.0),
+    ("time", "+", Color::rgb(150, 230, 120), 0.0),
+];
+const COL_GOLD: Color = Color::rgb(245, 205, 90);
+const COL_HIT: Color = Color::rgb(120, 230, 160);
+const COL_HOVER: Color = Color::rgb(250, 210, 110);
+const COL_BAR_BG: Color = Color::rgb(40, 46, 64);
 
 struct Diff {
     key: &'static str,
@@ -122,7 +162,7 @@ const SHIELD: usize = 0;
 const TRIPLE: usize = 1;
 const RAPID: usize = 2;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Rock {
     x: f64,
     y: f64,
@@ -182,9 +222,11 @@ pub struct AsteroidsGame {
     small: Font,
     tiny: Font,
     tiny_mono: Font,
+    mono: Font,
     anim_t: f64,
     stars: Vec<(i32, i32, i32, i32)>,
     diff_panel: Rect,
+    diff_text_dy: (i32, i32),
     diff_left: Rect,
     diff_right: Rect,
     ufo_rect: Rect,
@@ -207,6 +249,19 @@ pub struct AsteroidsGame {
     ending: f64,
     pressed: [Pressed; 2],
     hint_t: f64,
+    // Klick-Modus
+    click: bool,
+    click_best: i64,
+    click_points: i64,
+    streak: i64,
+    wave_time: f64,
+    wave_time_full: f64,
+    slow_t: f64,
+    rings: Vec<(f64, f64, f64, i32)>,
+    mouse: Option<(i32, i32)>,
+    time_up: bool,
+    new_best: bool,
+    tick: i64,
 }
 
 impl AsteroidsGame {
@@ -222,10 +277,12 @@ impl AsteroidsGame {
             powerups_on: true,
             small: f.clone(),
             tiny: f.clone(),
-            tiny_mono: f,
+            tiny_mono: f.clone(),
+            mono: f,
             anim_t: 0.0,
             stars: Vec::new(),
             diff_panel: z,
+            diff_text_dy: (19, 41),
             diff_left: z,
             diff_right: z,
             ufo_rect: z,
@@ -248,6 +305,18 @@ impl AsteroidsGame {
             ending: 0.0,
             pressed: [Pressed::default(); 2],
             hint_t: 0.0,
+            click: false,
+            click_best: 0,
+            click_points: 0,
+            streak: 0,
+            wave_time: 0.0,
+            wave_time_full: 1.0,
+            slow_t: 0.0,
+            rings: Vec::new(),
+            mouse: None,
+            time_up: false,
+            new_best: false,
+            tick: 0,
         };
         g.reset();
         Box::new(g)
@@ -261,6 +330,7 @@ impl AsteroidsGame {
         self.small = ui::f(sz(0.030, 13, 20));
         self.tiny = ui::f(sz(0.024, 11, 17));
         self.tiny_mono = ui::font(sz(0.024, 11, 17), false, true);
+        self.mono = ui::font(sz(0.040, 16, 26), false, true);
     }
 
     fn make_stars(&mut self) {
@@ -281,7 +351,9 @@ impl AsteroidsGame {
         self.b.score = 0;
         self.b.game_over = false;
         self.winner = None;
-        self.ships = if self.b.multiplayer {
+        self.ships = if self.click {
+            Vec::new() // Klick-Modus: kein Schiff
+        } else if self.b.multiplayer {
             vec![Ship::new(w * 0.35, h / 2.0, COL_P1), Ship::new(w * 0.65, h / 2.0, COL_P2)]
         } else {
             vec![Ship::new(w / 2.0, h / 2.0, COL_P1)]
@@ -301,22 +373,35 @@ impl AsteroidsGame {
         self.ending = 0.0;
         self.pressed = [Pressed::default(); 2];
         self.hint_t = 0.0;
+        if self.click {
+            self.click_start_run();
+        }
     }
 
+    /// Setup-Knoepfe zwischen Untertitel (Modus) und den zwei Hinweiszeilen;
+    /// reicht die Hoehe nicht (480x360), rueckt alles kompakter zusammen.
     fn build_setup_layout(&mut self) {
         let (w, h) = (self.b.width, self.b.height);
         let cx = w / 2;
         let bw = 420.min(w - 60);
-        let top = 108.max((h as f64 * 0.22) as i32);
+        let mut top = 130.max((h as f64 * 0.22) as i32);
+        let bottom = h - 52;
+        let (mut ph, mut pgap, mut bh, mut gap, mut sgap, mut sh) = (56, 22, 42, 10, 8, 50);
+        self.diff_text_dy = (19, 41);
+        if top + ph + pgap + 2 * bh + gap + sgap + sh > bottom {
+            (ph, pgap, bh, gap, sgap, sh) = (44, 10, 32, 6, 6, 36);
+            self.diff_text_dy = (15, 33);
+            let need = ph + pgap + 2 * bh + gap + sgap + sh;
+            top = 126.max(top.min(bottom - need));
+        }
         let l = cx - py::fdiv32(bw, 2);
-        self.diff_panel = Rect::new(l, top, bw, 56);
-        self.diff_left = Rect::new(l, top, 40, 56);
-        self.diff_right = Rect::new(self.diff_panel.right() - 40, top, 40, 56);
-        let (bh, gap) = (42, 10);
-        let y0 = top + 78;
+        self.diff_panel = Rect::new(l, top, bw, ph);
+        self.diff_left = Rect::new(l, top, 40, ph);
+        self.diff_right = Rect::new(self.diff_panel.right() - 40, top, 40, ph);
+        let y0 = top + ph + pgap;
         self.ufo_rect = Rect::new(l, y0, bw, bh);
         self.power_rect = Rect::new(l, y0 + (bh + gap), bw, bh);
-        self.start_rect = Rect::new(cx - 95, y0 + 2 * (bh + gap) + 8, 190, 50);
+        self.start_rect = Rect::new(cx - 95, y0 + 2 * (bh + gap) + sgap, 190, sh);
     }
 
     fn cycle_diff(&mut self, step: i64) {
@@ -798,7 +883,7 @@ impl AsteroidsGame {
         self.particles.retain(|(p, _)| p[4] > 0.0);
     }
 
-    fn draw_rock(&self, s: &mut Surface, r: &Rock, ox: f64, oy: f64) {
+    fn draw_rock(&self, s: &mut Surface, r: &Rock, ox: f64, oy: f64, outline: Color) {
         let n = r.shape.len() as f64;
         let pts: Vec<(f64, f64)> = r
             .shape
@@ -810,7 +895,7 @@ impl AsteroidsGame {
             })
             .collect();
         draw::polygon(s, COL_ROCK_FILL, &pts, 0);
-        draw::polygon(s, COL_ROCK, &pts, 2);
+        draw::polygon(s, outline, &pts, 2);
     }
 
     fn draw_ship(&self, s: &mut Surface, sh: &Ship, ox: f64, oy: f64) {
@@ -849,7 +934,7 @@ impl AsteroidsGame {
     }
 
     fn draw_item(&self, s: &mut Surface, it: &Item, ox: f64, oy: f64) {
-        let (_, sym, farbe, _) = POWERUP_KINDS[it.kind];
+        let (_, sym, farbe, _) = if self.click { CLICK_POWERUPS[it.kind] } else { POWERUP_KINDS[it.kind] };
         if it.life < 2.5 && (self.anim_t * 6.0) as i64 % 2 == 0 {
             return;
         }
@@ -947,15 +1032,23 @@ impl AsteroidsGame {
         let p = ui::pal();
         let (w, h) = (self.b.width, self.b.height);
         ui::draw_background_ex(s, w, h, true, None);
-        let modus = if self.b.multiplayer { t("snake.multiplayer") } else { t("snake.singleplayer") };
+        let modus = if self.click {
+            // Bestwert gleich im Untertitel - passt in jeder Aufloesung
+            format!("{}  \u{b7}  {}", t("ast.mode.click"), tf("ast.click_best", &[("n", &self.click_best.to_string())]))
+        } else if self.b.multiplayer {
+            t("snake.multiplayer")
+        } else {
+            t("snake.singleplayer")
+        };
         ui::draw_title_ex(s, w, "ASTEROIDS", Some(&modus), 52, None, None, Some(self.b.accent));
         let d = &DIFFS[self.diff];
         draw::rect_r(s, p.panel, self.diff_panel, 0, 10);
         draw::rect_r(s, self.b.accent, self.diff_panel, 2, 10);
         let name = self.b.font.render(&format!("{}:  {}", t("ah.difficulty"), t(&format!("ah.diff.{}", d.key))), true, p.text);
-        s.blr(&name, name.get_rect().center_at((self.diff_panel.centerx(), self.diff_panel.y + 19)));
+        let (dy_name, dy_info) = self.diff_text_dy;
+        s.blr(&name, name.get_rect().center_at((self.diff_panel.centerx(), self.diff_panel.y + dy_name)));
         let info = self.tiny.render(&t("ast.diff_note"), true, p.text_dim);
-        s.blr(&info, info.get_rect().center_at((self.diff_panel.centerx(), self.diff_panel.y + 41)));
+        s.blr(&info, info.get_rect().center_at((self.diff_panel.centerx(), self.diff_panel.y + dy_info)));
         for (r, sym) in [(self.diff_left, "<"), (self.diff_right, ">")] {
             let arr = self.b.big_font.render(sym, true, self.b.accent);
             s.blr(&arr, arr.get_rect().center_at(r.center()));
@@ -966,8 +1059,409 @@ impl AsteroidsGame {
         ui::draw_button_ex(s, self.start_rect, &t("common.start"), &self.b.font, true, None, None, Some(p.green));
         let hint = self.small.render(&t("ast.setup_hint"), true, p.text_dim);
         s.blr(&hint, hint.get_rect().center_at((w / 2, h - 38)));
-        let h2 = self.tiny.render(&t("ast.controls_hint"), true, p.green);
+        let h2 = self.tiny.render(&t(if self.click { "ast.click_controls" } else { "ast.controls_hint" }), true, p.green);
         s.blr(&h2, h2.get_rect().center_at((w / 2, h - 16)));
+    }
+
+    // ===================================================== Klick-Modus
+    // Uebertragen aus `games/asteroids_click.py`: kein Schiff, Brocken/UFO/
+    // Power-Ups anklicken, Wellen-Uhr mit Zeitbonus, Combo, eigener Bestwert.
+
+    fn click_load_best(&mut self) {
+        let raw = store::load_section(CLICK_SECTION);
+        let best = match raw.get("click_best") {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+            _ => 0,
+        };
+        self.click_best = if best > 0 { best } else { 0 };
+    }
+
+    fn click_save_best(&mut self) {
+        let mut sec = Map::new();
+        sec.insert("click_best".into(), json!(self.click_best));
+        store::save_section(CLICK_SECTION, sec);
+    }
+
+    fn click_start_run(&mut self) {
+        self.click_points = 0;
+        self.streak = 0;
+        self.wave_time = 0.0;
+        self.wave_time_full = 1.0;
+        self.slow_t = 0.0;
+        self.rings.clear();
+        self.mouse = None;
+        self.time_up = false;
+        self.new_best = false;
+        self.tick = 0;
+    }
+
+    /// Uhr einer Welle: Grundzeit + Zeit je grossem Brocken (wie `spawn_wave`).
+    fn click_wave_time(&self) -> f64 {
+        let anzahl = 10.min(DIFFS[self.diff].rocks + self.wave - 1);
+        CLICK_TIME_BASE + CLICK_TIME_PER_ROCK[self.diff] * anzahl as f64
+    }
+
+    /// Laeuft gerade eine Welle (Uhr tickt, Fehlklicks zaehlen)?
+    fn click_running(&self) -> bool {
+        !self.pending_wave && self.banner_t <= 0.0 && self.ending <= 0.0
+    }
+
+    fn combo(&self) -> i64 {
+        COMBO_MAX.min(1 + self.streak / COMBO_STEP)
+    }
+
+    fn click_event(&mut self, ev: &InputEvent) {
+        if ev.kind == Kind::MouseMove {
+            self.mouse = Some(ev.pos);
+            return;
+        }
+        if ev.kind == Kind::KeyDown {
+            if self.b.game_over {
+                if ev.key_in(&["Return", "space"]) {
+                    self.start_play();
+                } else if ev.key_in(&["s", "S"]) {
+                    self.setup = true;
+                    self.b.play_sound("click");
+                }
+            }
+            return;
+        }
+        if ev.kind != Kind::MouseDown || ev.button != 1 {
+            return;
+        }
+        self.mouse = Some(ev.pos);
+        if self.b.game_over || self.ending > 0.0 {
+            return;
+        }
+        self.click_at(ev.pos);
+    }
+
+    fn click_at(&mut self, pos: (i32, i32)) {
+        let (x, y) = (pos.0 as f64, pos.1 as f64);
+        // 1. Power-Ups liegen obenauf
+        for ii in (0..self.items.len()).rev() {
+            let it = self.items[ii];
+            if py::hypot(x - it.x, y - it.y) < ITEM_HIT_R {
+                self.click_hit(x, y);
+                self.click_power(ii);
+                return;
+            }
+        }
+        // 2. UFO
+        if let Some(u) = self.ufo {
+            if py::hypot(x - u.x, y - u.y) < UFO_R + UFO_HIT_PAD {
+                self.click_hit(x, y);
+                self.spawn_particles(u.x, u.y, (240, 150, 90), 18);
+                self.click_points += UFO_POINTS * self.combo();
+                self.ufo = None;
+                self.ufo_timer = DIFFS[self.diff].ufo_every * py::uniform(0.9, 1.3);
+                self.b.play_sound("point");
+                self.b.play_sound("explode");
+                return;
+            }
+        }
+        // 3. Brocken - der oberste (zuletzt gezeichnete) zuerst
+        for ri in (0..self.rocks.len()).rev() {
+            let (rx, ry, rr, size) = (self.rocks[ri].x, self.rocks[ri].y, self.rocks[ri].r, self.rocks[ri].size);
+            if py::hypot(x - rx, y - ry) < rr + ROCK_HIT_PAD {
+                self.click_hit(x, y);
+                self.click_points += rock_def(size).3 * self.combo();
+                self.break_rock(ri, None);
+                return;
+            }
+        }
+        // Fehlklick - zaehlt nur, solange eine Welle laeuft
+        if self.click_running() && !self.rocks.is_empty() {
+            self.streak = 0;
+            self.rings.push((x, y, RING_T, RING_MISS));
+            self.b.play_sound("move");
+        }
+    }
+
+    fn click_hit(&mut self, x: f64, y: f64) {
+        self.streak += 1;
+        self.rings.push((x, y, RING_T, RING_HIT));
+        if self.streak % COMBO_STEP == 0 && self.streak / COMBO_STEP < COMBO_MAX {
+            self.b.play_sound("select");
+        }
+    }
+
+    fn click_power(&mut self, ii: usize) {
+        let it = self.items[ii];
+        let (kind, _sym, farbe, dauer) = CLICK_POWERUPS[it.kind];
+        // Python: items.remove(it) - das erste gleiche Element
+        if let Some(pos) = self.items.iter().position(|x| x.x == it.x && x.y == it.y && x.vx == it.vx && x.vy == it.vy && x.kind == it.kind && x.life == it.life) {
+            self.items.remove(pos);
+        }
+        self.spawn_particles(it.x, it.y, c3(farbe), 10);
+        self.b.play_sound("powerup");
+        match kind {
+            "slow" => {
+                self.slow_t = dauer;
+                self.flash_msg = Some((t("ast.pu.slow"), farbe, 1.6));
+            }
+            "bomb" => {
+                self.flash_msg = Some((t("ast.pu.bomb"), farbe, 1.6));
+                self.rings.push((it.x, it.y, BLAST_T, RING_BLAST));
+                self.shake = 0.35;
+                let mult = self.combo();
+                let ziele: Vec<Rock> = self.rocks.iter().filter(|r| py::hypot(r.x - it.x, r.y - it.y) < BOMB_R + r.r).cloned().collect();
+                for z in ziele {
+                    self.click_points += rock_def(z.size).3 * mult;
+                    // Python: rocks.remove(r) - das erste gleiche Element
+                    if let Some(ri) = self.rocks.iter().position(|r| *r == z) {
+                        self.break_rock(ri, None);
+                    }
+                }
+            }
+            _ => {
+                self.wave_time += EXTRA_TIME as f64;
+                self.wave_time_full = self.wave_time_full.max(self.wave_time);
+                self.flash_msg = Some((tf("ast.pu.time", &[("n", &EXTRA_TIME.to_string())]), farbe, 1.6));
+            }
+        }
+    }
+
+    fn click_update(&mut self, dt: f64) {
+        // Klick-Ringe laufen auch nach dem Game Over aus
+        self.rings = self.rings.iter().filter(|r| r.2 > dt).map(|&(x, y, r, k)| (x, y, r - dt, k)).collect();
+        if self.setup || self.b.game_over {
+            return;
+        }
+        self.hint_t += dt;
+        if let Some((text, farbe, rest)) = self.flash_msg.take() {
+            if rest > dt {
+                self.flash_msg = Some((text, farbe, rest - dt));
+            }
+        }
+        // Wellen-Banner -> naechste Welle spawnen, Uhr stellen
+        if self.banner_t > 0.0 {
+            self.banner_t -= dt;
+            if self.banner_t <= 0.0 && self.pending_wave {
+                self.spawn_wave();
+                self.pending_wave = false;
+                self.wave_time += self.click_wave_time();
+                self.wave_time_full = self.wave_time;
+                self.tick = self.wave_time.ceil() as i64;
+            }
+        }
+        // Zeitlupe bremst alles, was fliegt (nicht die Uhr)
+        let md = if self.slow_t > 0.0 { dt * SLOW_FACTOR } else { dt };
+        self.slow_t = 0f64.max(self.slow_t - dt);
+        for i in 0..self.rocks.len() {
+            let r = &self.rocks[i];
+            let (x, y) = self.wrap(r.x + r.vx * md, r.y + r.vy * md, r.r);
+            let r = &mut self.rocks[i];
+            r.x = x;
+            r.y = y;
+            r.rot += r.spin * md;
+        }
+        self.update_items(md);
+        if self.ufos_on {
+            self.update_ufo(md);
+        }
+        // Nachlauf nach "ZEIT ABGELAUFEN!", dann Game Over
+        if self.ending > 0.0 {
+            self.ending -= dt;
+            if self.ending <= 0.0 {
+                self.click_finish();
+            }
+            return;
+        }
+        if !self.click_running() {
+            return;
+        }
+        if !self.rocks.is_empty() {
+            self.wave_time -= dt;
+            let sek = self.wave_time.ceil() as i64;
+            if sek < self.tick {
+                self.tick = sek;
+                if 0 < sek && sek <= TICK_FROM {
+                    self.b.play_sound("move");
+                }
+            }
+            if self.wave_time <= 0.0 {
+                self.click_time_up();
+            }
+            return;
+        }
+        // Welle geschafft: Zeitbonus, naechste Welle
+        let bonus = self.wave_time.ceil() as i64 * CLICK_BONUS_PER_SEC;
+        self.wave_time = 0.0;
+        if bonus > 0 {
+            self.click_points += bonus;
+            self.flash_msg = Some((tf("ast.time_bonus", &[("n", &bonus.to_string())]), COL_OK, 2.0));
+        }
+        self.wave += 1;
+        self.banner_t = 2.0;
+        self.pending_wave = true;
+        self.b.play_sound("level");
+    }
+
+    fn click_time_up(&mut self) {
+        self.wave_time = 0.0;
+        self.time_up = true;
+        self.ending = TIME_UP_T;
+        self.shake = 0.4;
+        self.b.play_sound("hit");
+        self.b.rumble(200);
+    }
+
+    fn click_finish(&mut self) {
+        self.b.game_over = true;
+        self.b.score = 0;
+        self.flash_msg = None;
+        if self.click_points > self.click_best {
+            self.click_best = self.click_points;
+            self.new_best = true;
+            self.click_save_best();
+        }
+        self.b.play_sound("gameover");
+        self.b.rumble(250);
+    }
+
+    /// Brocken unter dem Mauszeiger (oberster zuerst) oder `None`.
+    fn click_hover(&self) -> Option<usize> {
+        let (mx, my) = self.mouse?;
+        if self.b.game_over || self.ending > 0.0 {
+            return None;
+        }
+        let (x, y) = (mx as f64, my as f64);
+        (0..self.rocks.len()).rev().find(|&i| py::hypot(x - self.rocks[i].x, y - self.rocks[i].y) < self.rocks[i].r + ROCK_HIT_PAD)
+    }
+
+    fn click_draw(&self, s: &mut Surface) {
+        s.fill_c(rgb(COL_BG.0, COL_BG.1, COL_BG.2));
+        let (mut ox, mut oy) = (0.0, 0.0);
+        if self.shake > 0.0 {
+            let amp = 10.0 * self.shake;
+            ox = py::uniform(-amp, amp);
+            oy = py::uniform(-amp, amp);
+        }
+        for &(x, y, gr, hell) in &self.stars {
+            let tw = hell + (30.0 * (self.anim_t * 1.5 + x as f64).sin()) as i32;
+            let c = 40.max(200.min(tw));
+            draw::circle(s, rgb(c, c, 255.min(c + 25)), (x, y), gr, 0);
+        }
+        for (p, col) in &self.particles {
+            let a = 0f64.max(1f64.min(p[4] / 0.7));
+            let m = |c: i32, bg: i32| (c as f64 * a + bg as f64 * (1.0 - a)) as i32;
+            draw::circle(s, rgb(m(col.0, COL_BG.0), m(col.1, COL_BG.1), m(col.2, COL_BG.2)), ((p[0] + ox) as i32, (p[1] + oy) as i32), 2, 0);
+        }
+        let hover = self.click_hover();
+        for (i, r) in self.rocks.iter().enumerate() {
+            self.draw_rock(s, r, ox, oy, if hover == Some(i) { COL_HOVER } else { COL_ROCK });
+        }
+        for it in &self.items {
+            self.draw_item(s, it, ox, oy);
+        }
+        if let Some(u) = &self.ufo {
+            self.draw_ufo(s, u, ox, oy);
+        }
+        self.click_draw_rings(s, ox, oy);
+        self.click_draw_hud(s);
+        if self.ending > 0.0 && !self.b.game_over {
+            self.b.draw_center_text(&t("ast.time_up"), &self.b.big_font, COL_BAD, -40);
+        }
+        if self.b.game_over {
+            self.click_draw_game_over(s);
+        }
+    }
+
+    fn click_draw_rings(&self, s: &mut Surface, ox: f64, oy: f64) {
+        for &(x, y, rest, art) in &self.rings {
+            let (farbe, rad) = if art == RING_BLAST {
+                let f = 1.0 - rest / BLAST_T;
+                (CLICK_POWERUPS[1].2, (20.0 + (BOMB_R - 20.0) * f) as i32)
+            } else {
+                let f = 1.0 - rest / RING_T;
+                (if art == RING_HIT { COL_HIT } else { COL_BAD }, (6.0 + 14.0 * f) as i32)
+            };
+            let a = 0f64.max(1f64.min(rest / if art == RING_BLAST { BLAST_T } else { RING_T }));
+            let m = |c: u8, bg: i32| (c as f64 * a + bg as f64 * (1.0 - a)) as i32;
+            let col = rgb(m(farbe.r, COL_BG.0), m(farbe.g, COL_BG.1), m(farbe.b, COL_BG.2));
+            draw::circle(s, col, ((x + ox) as i32, (y + oy) as i32), rad, 2);
+        }
+    }
+
+    fn click_draw_hud(&self, s: &mut Surface) {
+        let (w, h) = (self.b.width, self.b.height);
+        // Punkte + Combo (links)
+        let img = self.b.font.render(&self.click_points.to_string(), true, COL_TEXT);
+        s.bl(&img, (12, 8));
+        let mult = self.combo();
+        let cimg = self.tiny.render(&tf("ast.combo", &[("n", &mult.to_string())]), true, if mult > 1 { COL_GOLD } else { COL_DIM });
+        s.bl(&cimg, (12, 40));
+        let bar = Rect::new(12, 40 + cimg.h() + 3, 70, 4);
+        draw::rect(s, COL_BAR_BG, bar, 0);
+        let teil = if mult >= COMBO_MAX { 1.0 } else { (self.streak % COMBO_STEP) as f64 / COMBO_STEP as f64 };
+        if teil > 0.0 {
+            draw::rect(s, COL_GOLD, (bar.x, bar.y, (bar.w as f64 * teil) as i32, bar.h), 0);
+        }
+        let y = bar.bottom() + 6;
+        if self.slow_t > 0.0 {
+            let (_, sym, farbe, _) = CLICK_POWERUPS[0];
+            let txt = self.tiny_mono.render(&format!("{sym} {:2}s", self.slow_t.ceil() as i64), true, farbe);
+            s.bl(&txt, (12, y));
+        }
+        // Uhr + Bestwert (rechts)
+        let laeuft = self.click_running() && !self.rocks.is_empty();
+        let mut zeit = self.wave_time;
+        if self.pending_wave {
+            zeit += self.click_wave_time();
+        }
+        let sek = 0.max(zeit.ceil() as i64);
+        let farbe = if !laeuft {
+            COL_DIM
+        } else if sek <= TICK_FROM {
+            COL_BAD
+        } else {
+            COL_TEXT
+        };
+        let uhr = self.mono.render(&format!("{}:{:02}", sek / 60, sek % 60), true, farbe);
+        s.bl(&uhr, (w - 12 - uhr.w(), 8));
+        let bar = Rect::new(w - 12 - 90, 8 + uhr.h() + 3, 90, 4);
+        draw::rect(s, COL_BAR_BG, bar, 0);
+        let teil = if self.pending_wave { 1.0 } else { 0f64.max(1f64.min(self.wave_time / 0.001f64.max(self.wave_time_full))) };
+        if teil > 0.0 {
+            let bw = (bar.w as f64 * teil) as i32;
+            draw::rect(s, farbe, (bar.right() - bw, bar.y, bw, bar.h), 0);
+        }
+        let best = self.tiny.render(&tf("ast.click_best", &[("n", &self.click_best.to_string())]), true, COL_DIM);
+        s.bl(&best, (w - 12 - best.w(), bar.bottom() + 5));
+        // Welle (Mitte), Banner, Einblendungen, Hinweis
+        let wimg = self.small.render(&tf("ast.wave", &[("n", &self.wave.to_string())]), true, self.b.accent);
+        s.blr(&wimg, wimg.get_rect().midtop_at((w / 2, 8)));
+        if self.banner_t > 0.0 && !self.b.game_over {
+            let mut img = self.b.big_font.render(&tf("ast.wave", &[("n", &self.wave.to_string())]), true, self.b.accent);
+            img.set_alpha(Some(0.max(255.min((255.0 * self.banner_t) as i32)) as u8));
+            s.blr(&img, img.get_rect().center_at((w / 2, h / 2 - 40)));
+        }
+        if let Some((text, fcol, _)) = &self.flash_msg {
+            let img = self.b.font.render(text, true, *fcol);
+            s.blr(&img, img.get_rect().midtop_at((w / 2, 40)));
+        }
+        if self.hint_t < 6.0 {
+            let hint = self.tiny.render(&t("ast.click_controls"), true, COL_DIM);
+            s.blr(&hint, hint.get_rect().midbottom_at((w / 2, h - 8)));
+        }
+    }
+
+    fn click_draw_game_over(&self, s: &mut Surface) {
+        let (w, h) = (self.b.width, self.b.height);
+        let mut ov = pg::surface_alpha(w, h);
+        ov.fill_c(rgba(0, 0, 0, 150));
+        s.bl(&ov, (0, 0));
+        let b = &self.b;
+        b.draw_center_text(&t("ast.time_up"), &b.big_font, COL_BAD, -60);
+        b.draw_center_text(&tf("common.points", &[("score", &self.click_points.to_string())]), &b.font, COL_TEXT, -14);
+        b.draw_center_text(&tf("ast.wave_reached", &[("n", &self.wave.to_string())]), &b.font, COL_DIM, 16);
+        if self.new_best {
+            b.draw_center_text(&t("ast.new_best"), &b.font, COL_GOLD, 46);
+        } else {
+            b.draw_center_text(&tf("ast.click_best", &[("n", &self.click_best.to_string())]), &b.font, COL_DIM, 46);
+        }
+        b.draw_center_text(&t("ah.restart_hint"), &b.font, COL_TEXT, 80);
     }
 }
 
@@ -976,6 +1470,28 @@ impl Game for AsteroidsGame {
     /// `getattr(self, "state", None) != "setup"`).
     fn match_active(&self) -> bool {
         !self.setup
+    }
+    /// Der Klick-Modus hat seinen eigenen Bestwert (`score` bleibt 0).
+    fn show_highscore_banner(&self) -> bool {
+        !self.click
+    }
+    /// Die Wellen-Uhr des Klick-Modus soll im Hintergrund nicht weiterlaufen.
+    fn pause_on_blur(&self) -> bool {
+        self.click && !self.setup && !self.b.game_over
+    }
+    fn match_score(&self) -> i64 {
+        if self.click {
+            self.click_points
+        } else {
+            self.b.score
+        }
+    }
+    fn match_info(&self) -> Option<Map<String, Value>> {
+        if self.click && !self.setup {
+            Some(info_map(vec![("lv", self.wave.into())]))
+        } else {
+            None
+        }
     }
     fn base(&self) -> &GameBase {
         &self.b
@@ -988,12 +1504,16 @@ impl Game for AsteroidsGame {
         self.b.score = 0;
         self.b.game_over = false;
         self.winner = None;
+        self.click = self.b.mode == "click";
         self.diff = self.b.opt_i64("asteroids", "difficulty", 1).clamp(0, 2) as usize;
         self.ufos_on = self.b.opt_bool("asteroids", "ufos", true);
         self.powerups_on = self.b.opt_bool("asteroids", "powerups", true);
         self.make_fonts();
         self.anim_t = 0.0;
         self.make_stars();
+        if self.click {
+            self.click_load_best();
+        }
         self.build_setup_layout();
         self.setup = true;
         self.start_run();
@@ -1017,6 +1537,10 @@ impl Game for AsteroidsGame {
     fn handle_event(&mut self, ev: &InputEvent) {
         if self.setup {
             self.handle_setup_event(ev);
+            return;
+        }
+        if self.click {
+            self.click_event(ev);
             return;
         }
         let acts = ["left", "right", "up"];
@@ -1065,6 +1589,10 @@ impl Game for AsteroidsGame {
         self.update_particles(dt);
         if self.shake > 0.0 {
             self.shake = 0f64.max(self.shake - dt * 1.6);
+        }
+        if self.click {
+            self.click_update(dt);
+            return;
         }
         if self.setup || self.b.game_over {
             return;
@@ -1120,6 +1648,10 @@ impl Game for AsteroidsGame {
             self.draw_setup(&mut s);
             return;
         }
+        if self.click {
+            self.click_draw(&mut s);
+            return;
+        }
         s.fill_c(rgb(COL_BG.0, COL_BG.1, COL_BG.2));
         let (mut ox, mut oy) = (0.0, 0.0);
         if self.shake > 0.0 {
@@ -1138,7 +1670,7 @@ impl Game for AsteroidsGame {
             draw::circle(&mut s, rgb(m(col.0, COL_BG.0), m(col.1, COL_BG.1), m(col.2, COL_BG.2)), ((p[0] + ox) as i32, (p[1] + oy) as i32), 2, 0);
         }
         for r in &self.rocks {
-            self.draw_rock(&mut s, r, ox, oy);
+            self.draw_rock(&mut s, r, ox, oy, COL_ROCK);
         }
         for it in &self.items {
             self.draw_item(&mut s, it, ox, oy);
@@ -1179,6 +1711,7 @@ pub const INFO: GameInfo = GameInfo {
     key: "asteroids",
     class_name: "AsteroidsGame",
     supports_multiplayer: true,
-    modes: &[],
+    // Einzel/Mehr behalten ihre bisherigen Knopf-Texte, dazu der Klick-Modus.
+    modes: &[("single", "pregame.single"), ("multi", "pregame.multi"), ("click", "ast.mode.click")],
     make: AsteroidsGame::new,
 };
